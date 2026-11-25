@@ -199,7 +199,8 @@ internal class WorkspaceDocumentCommands(private val runtime: WorkspaceRuntime<R
         }
         val prepared = withContext(draftInputs) {
             runtime.prepareDraft(projectId, state, draftEdits,
-                editFailure = { index, failure -> WorkspaceBatchEditException(index, edits[index].operation, failure) })
+                editFailure = { index, failure -> WorkspaceBatchEditException(index, edits[index].operation, failure) },
+                needsFreshModel = { idx -> edits[idx].operation !in motionBatchOperations })
         }
         runInterruptible(Dispatchers.Default) {
             WorkspaceAssetLayerEdits.validate(prepared.before.document, prepared.draft.document, prepared.model)
@@ -277,6 +278,13 @@ internal class WorkspaceDocumentCommands(private val runtime: WorkspaceRuntime<R
         }
 
     companion object {
+        private val motionBatchOperations = setOf(
+            "motion_put", "motion_delete", "motion_seed_builtin", "motion_set_key", "motion_delete_key",
+            "motion_remove_curve", "motion_pose", "motion_move_keys", "motion_delete_keys", "motion_paste_keys",
+            "motion_replace_keys", "motion_preset", "motion_create", "motion_duplicate", "motion_rename",
+            "motion_properties", "motion_close_loop", "motion_set_event", "motion_delete_event",
+        )
+
         internal suspend fun buildTurnStyleStack(document: WorkspaceDocument, current: RigPreviewModel, request: JsonObject, shareOwner: Boolean = true): RigPreviewModel {
             val context = currentCoroutineContext()
             return runInterruptible(Dispatchers.Default) {

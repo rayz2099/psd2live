@@ -128,4 +128,62 @@ class RigModifierPipelineTest {
             io.github.psd2live.application.WorkspaceSettingsIntent.parse(document, preview, buildJsonObject { put("headStrength", 0.5f) })
         }
     }
+
+    @Test fun ordinaryClipsTargetingModifierParametersSurviveCompilePreviewAndReopen(): Unit = runBlocking<Unit> {
+        val project = SyntheticProject(temp.resolve("mod-motion"), 1, 12, 1)
+        val source = project.tree.head().snapshot
+        val empty = PSD2LivePipeline().buildPreview(source.source, config(RigModifierStack()))
+        val target = ModifierTarget("mesh", empty.rig.puppet.drawables.single().id.raw)
+        val swing = RigSwingEdit.single("template", "Mesh swing", SwingKind.LATERAL, listOf(target.id), listOf("P"))
+        val modClip = MotionClip("template", "Generated Idle", duration = 2f,
+            curves = listOf(MotionCurve("ParamInput", listOf(MotionKey(0f, 0f), MotionKey(2f, 0.5f)))))
+        val stack = RigModifierStack()
+            .add("swing", 1, listOf(target), swing.toJson(), id = "sway")
+            .add("motion", 1, listOf(target), MotionClips.toJson(modClip), id = "mod_motion")
+        val modParam = stack.instances.first().outputId("swing:lateral:0")
+        val mixedClip = MotionClip("mixed", "Mixed Motion", duration = 2f, curves = listOf(
+            MotionCurve("ParamInput", listOf(MotionKey(0f, 0f), MotionKey(1f, 0.8f), MotionKey(2f, 0f))),
+            MotionCurve(modParam, listOf(MotionKey(0f, 0f), MotionKey(1f, 0.6f), MotionKey(2f, 0f))),
+        ))
+        val modOnlyClip = MotionClip("mod_only", "Modifier Only", duration = 2f, curves = listOf(
+            MotionCurve(modParam, listOf(MotionKey(0f, 0f), MotionKey(1f, 0.75f), MotionKey(2f, 0f))),
+        ))
+        val rigEdits = RigEditOverlay(
+            parameterEdits = parameters,
+            motionClips = listOf(mixedClip, modOnlyClip),
+            modifierStack = stack.toJson(),
+        )
+        val cfg = PipelineConfig(atlasSize = 64, meshSpacing = 8, rigEdits = rigEdits)
+        val document = source.copy(rigEdits = rigEdits, settings = WorkspaceSettingsCodec.encode(cfg))
+
+        val preview = WorkspacePreviewBuilder().build(document)
+        val expected = RigIrCompiler.compile(preview)
+        assertEquals(listOf("mixed", "mod_only", stack.instances[1].outputId("motion")), expected.clips.map { it.id })
+        assertEquals(listOf("ParamInput", modParam), expected.clips[0].curves.map { it.parameter })
+        assertEquals(listOf(modParam), expected.clips[1].curves.map { it.parameter })
+
+        val motionAssets = preview.runtimeBundle.assets.filter { it.path.endsWith(".motion3.json") }
+        assertEquals(3, motionAssets.size)
+        val exportedCurveIds = motionAssets.associate { asset ->
+            val obj = Json.parseToJsonElement(asset.bytes.decodeToString()).jsonObject
+            asset.path to obj.getValue("Curves").jsonArray.map { it.jsonObject.getValue("Id").jsonPrimitive.content }
+        }
+        assertTrue(exportedCurveIds.values.any { it == listOf("ParamInput", modParam) },
+            "Expected [ParamInput, $modParam] in $exportedCurveIds")
+        assertTrue(exportedCurveIds.values.any { it == listOf(modParam) },
+            "Expected [$modParam] in $exportedCurveIds")
+
+        val cold = PSD2LivePipeline().buildPreview(document.source, document.config())
+        assertEquals(expected, RigIrCompiler.compile(cold))
+
+        val revision = WorkspaceRevisions.of(document)
+        project.tree.commit(project.tree.head().node.id, document, revision, revision, "Add ordinary + modifier motions", "user")
+        project.store.persistHistory(SyntheticProject.PROJECT, project.tree.state())
+        val saved = temp.resolve("mod-motion.psd2live")
+        ProjectRepository(writeHeadCache = false).save(project.capture(), saved)
+        ProjectRepository().open(saved).use { reopened ->
+            val restored = WorkspacePreviewBuilder().build(reopened.history.head().snapshot)
+            assertEquals(expected, RigIrCompiler.compile(restored))
+        }
+    }
 }

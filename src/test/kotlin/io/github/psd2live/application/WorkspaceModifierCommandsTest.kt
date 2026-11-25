@@ -2083,4 +2083,97 @@ class WorkspaceModifierCommandsTest {
         f.edit("modifier_apply", id("body"))
         assertEquals(RigIrCompiler.compile(before.model), RigIrCompiler.compile(f.now.model))
     }
+
+    @Test fun batchMotionEditsCoalesceRebuildsAndPreservePostModifierCurvesAcrossPrefixApply(): Unit = runBlocking<Unit> {
+        val source = SyntheticProject(temp.resolve("batch-motion"), 1, 12, 1).tree.head().snapshot
+        val config = PipelineConfig(atlasSize = 64, meshSpacing = 8, rigEdits = RigEditOverlay(
+            parameterEdits = listOf(
+                RigParameterEdit("ParamInput", "Input", -1f, 1f, 0f, created = true),
+                RigParameterEdit("ParamOutput", "Output", -1f, 1f, 0f, created = true),
+            ),
+            modifierStack = RigModifierStack().toJson(),
+        ))
+        val doc = source.copy(settings = WorkspaceSettingsCodec.encode(config), rigEdits = config.rigEdits)
+        val builder = WorkspacePreviewBuilder()
+        var rebuildCount = 0
+        val runtime = WorkspaceRuntime<RigPreviewModel>(
+            { builder.build(it) },
+            rebuildFrom = { d, prev -> rebuildCount++; builder.build(d, prev) },
+        )
+        runtime.install(runtime.state.value.state, "batch-motion", doc, builder.build(doc))
+        val commands = WorkspaceDocumentCommands(runtime)
+        val target = ModifierTarget("mesh", runtime.capture().model.rig.puppet.drawables.first().id.raw)
+        val swing = RigSwingEdit.single("template", "Mesh swing", SwingKind.LATERAL, listOf(target.id), listOf("P"))
+
+        suspend fun runBatch(summary: String, edits: List<WorkspaceDocumentOperation>) {
+            val cur = runtime.capture()
+            commands.execute(cur.projectId, cur.state, summary, edits, MutationAuthor.USER)
+        }
+
+        runBatch("Add swing and modifier motion", listOf(
+            WorkspaceDocumentOperation("modifier_add", buildJsonObject {
+                put("type", "swing"); put("version", 1); put("id", "sway"); put("config", swing.toJson())
+                putJsonArray("targets") { addJsonObject { put("kind", target.kind); put("id", target.id) } }
+            }),
+            WorkspaceDocumentOperation("modifier_add", buildJsonObject {
+                put("type", "motion"); put("version", 1); put("id", "mod_motion"); put("config", MotionClips.toJson(motion()))
+                putJsonArray("targets") { addJsonObject { put("kind", target.kind); put("id", target.id) } }
+            }),
+        ))
+
+        val modParam = RigModifierStack.fromJson(runtime.capture().document.rigEdits.modifierStack!!)
+            .instances.first { it.id == "sway" }.outputId("swing:lateral:0")
+
+        rebuildCount = 0
+        val motionEdits = buildList {
+            add(WorkspaceDocumentOperation("motion_create", buildJsonObject { put("id", "mixed"); put("name", "Mixed") }))
+            add(WorkspaceDocumentOperation("motion_properties", buildJsonObject { put("id", "mixed"); put("duration", 4.0) }))
+            for (i in 0..4) {
+                add(WorkspaceDocumentOperation("motion_set_key", buildJsonObject {
+                    put("id", "mixed"); put("parameter", "ParamInput")
+                    putJsonObject("key") { put("time", i * 0.8); put("value", if (i % 2 == 0) 0.0 else 0.5) }
+                }))
+                add(WorkspaceDocumentOperation("motion_set_key", buildJsonObject {
+                    put("id", "mixed"); put("parameter", modParam)
+                    putJsonObject("key") { put("time", i * 0.8); put("value", if (i % 2 == 0) 0.0 else 0.6) }
+                }))
+            }
+            add(WorkspaceDocumentOperation("motion_create", buildJsonObject { put("id", "mod_only"); put("name", "Mod Only") }))
+            add(WorkspaceDocumentOperation("motion_properties", buildJsonObject { put("id", "mod_only"); put("duration", 4.0) }))
+            for (i in 0..4) {
+                add(WorkspaceDocumentOperation("motion_set_key", buildJsonObject {
+                    put("id", "mod_only"); put("parameter", modParam)
+                    putJsonObject("key") { put("time", i * 0.8); put("value", if (i % 2 == 0) 0.0 else 0.8) }
+                }))
+            }
+        }
+        runBatch("Author 19 motion edits", motionEdits)
+        assertEquals(1, rebuildCount, "Consecutive motion edits must coalesce into a single final rebuild")
+
+        val compiledAfterBatch = RigIrCompiler.compile(runtime.capture().model)
+        val modClipId = stack(Fixture(runtime, builder, target)).instances.first { it.id == "mod_motion" }.outputId("motion")
+        assertEquals(listOf("mixed", "mod_only", modClipId), compiledAfterBatch.clips.map { it.id })
+        assertEquals(listOf("ParamInput", modParam), compiledAfterBatch.clips[0].curves.map { it.parameter })
+        assertEquals(listOf(modParam), compiledAfterBatch.clips[1].curves.map { it.parameter })
+
+        rebuildCount = 0
+        runBatch("Motion edit followed by parameter create", listOf(
+            WorkspaceDocumentOperation("motion_set_key", buildJsonObject {
+                put("id", "mod_only"); put("parameter", modParam)
+                putJsonObject("key") { put("time", 2.0); put("value", 0.25) }
+            }),
+            WorkspaceDocumentOperation("parameter_create", buildJsonObject {
+                put("parameter_id", "ParamExtra"); put("name", "Extra"); put("min", 0.0); put("max", 1.0); put("default", 0.0)
+            }),
+        ))
+        assertEquals(2, rebuildCount, "A non-motion edit after motion edits must see a freshly rebuilt model")
+
+        val expectedBeforeApply = RigIrCompiler.compile(runtime.capture().model)
+        runBatch("Apply modifier prefix", listOf(
+            WorkspaceDocumentOperation("modifier_apply", buildJsonObject { put("id", "mod_motion"); put("scope", "prefix") }),
+        ))
+        assertTrue(RigModifierStack.fromJson(runtime.capture().document.rigEdits.modifierStack!!).instances.isEmpty())
+        assertEquals(expectedBeforeApply, RigIrCompiler.compile(runtime.capture().model))
+        assertEquals(expectedBeforeApply, RigIrCompiler.compile(builder.build(runtime.capture().document)))
+    }
 }

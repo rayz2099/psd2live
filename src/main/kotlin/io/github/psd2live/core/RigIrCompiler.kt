@@ -212,6 +212,66 @@ internal object RigIrCompiler {
         return MotionPresets.renamed(native, renames)
     }
 
+	private fun authoredClip(config: PipelineConfig, group: String, file: String, clip: MotionClip): Clip =
+		config.rigEdits.motionSources[clip.id]
+			?.let { AppliedMotionRecords.compile(clip, it).copy(group = group, file = file) }
+			?: Clip(
+				clip.id, clip.name, group, file, clip.duration, clip.fps, clip.loop,
+				clip.fadeIn.takeUnless { clip.runtimeDefaultFades }, clip.fadeOut.takeUnless { clip.runtimeDefaultFades },
+				clip.curves.map(MotionGenerator::curve), clip.events.map { ClipEvent(it.time, it.value) },
+			)
+
+	/**
+	 * Reconcile ordinary authored clips (not owned by modifier instances) against the final post-modifier parameters
+	 * when their curves target modifier-generated parameters that did not exist in the pre-modifier authoring rig.
+	 */
+	internal fun withPostModifierAuthoredClips(rig: BuiltRig, config: PipelineConfig, inputClips: List<Clip>, output: RigIR): RigIR {
+		if (config.rigEdits.modifierStack == null || !config.exportMotions || authoredMeshOnly(config)) return output
+		val stack = RigModifierStack.fromJson(config.rigEdits.modifierStack)
+		val modifierOwnedIds = buildSet {
+			for (instance in stack.instances) {
+				val node = stack.appliedNodes[instance.id]
+				if (node != null) {
+					addAll(node.motionOutputs)
+					node.authoredMotions.orEmpty().forEach { add(MotionClips.fromJson(it).id) }
+				} else if (instance.type == "motion") {
+					add(instance.outputId("motion"))
+				}
+			}
+		}
+		val ordinaryRaw = config.rigEdits.motionClips.filter { it.builtin == null && it.enabled && it.id !in modifierOwnedIds }
+		if (ordinaryRaw.isEmpty()) return output
+		val inputById = inputClips.associateBy { it.id }
+		val outputById = output.clips.associateBy { it.id }
+		val replaceableIds = ordinaryRaw.mapNotNullTo(HashSet()) { clip ->
+			val inClip = inputById[clip.id]
+			val outClip = outputById[clip.id]
+			clip.id.takeIf { (outClip == null && inClip == null) || (outClip != null && outClip == inClip) }
+		}
+		if (replaceableIds.isEmpty()) return output
+		val nonReplaceableFiles = output.clips.filterNot { it.id in replaceableIds }.mapTo(HashSet()) { it.file }
+		val targetRaw = ordinaryRaw.filter { it.id in replaceableIds }
+		val reconciled = MotionClips.reconcileParameters(targetRaw, rig.puppet.parameters)
+		val stems = MotionClips.exportStems(reconciled, nonReplaceableFiles)
+		val available = parameterIds(rig)
+		val compiledById = buildMap<String, Clip> {
+			for (clip in reconciled) {
+				val group = clip.exportGroup ?: if (clip.loop) "Idle" else clip.name
+				val compiled = authoredClip(config, group, stems.getValue(clip.id), clip)
+				if (compiled.curves.any { it.parameter in available } || compiled.targetCurves.isNotEmpty() ||
+					compiled.events.isNotEmpty() || compiled.id in config.rigEdits.motionSources) {
+					put(compiled.id, compiled.copy(curves = compiled.curves.filter { it.parameter in available }))
+				}
+			}
+		}
+		val existingIds = output.clips.mapTo(HashSet()) { it.id }
+		val added = reconciled.mapNotNull { clip -> compiledById[clip.id]?.takeIf { it.id !in existingIds } }
+		val replaced = output.clips.mapNotNull { clip -> if (clip.id in replaceableIds) compiledById[clip.id] else clip }
+		val firstModifierIndex = replaced.indexOfFirst { it.id in modifierOwnedIds }.takeIf { it >= 0 } ?: replaced.size
+		val merged = replaced.subList(0, firstModifierIndex) + added + replaced.subList(firstModifierIndex, replaced.size)
+		return if (merged == output.clips) output else output.copy(clips = merged)
+	}
+
 	private fun compileClips(rig: BuiltRig, config: PipelineConfig, physicsDriven: Set<String>, parameterIds: Set<String>,
                              generatePresets: Boolean): List<Clip> {
 		val clips = MotionClips.reconcileParameters(config.rigEdits.motionClips, rig.puppet.parameters)
@@ -220,11 +280,7 @@ internal object RigIrCompiler {
 			if (clip != null && (clip.curves.any { it.parameter in parameterIds } || clip.targetCurves.isNotEmpty() ||
                 clip.events.isNotEmpty() || clip.id in config.rigEdits.motionSources)) result += clip.copy(curves = clip.curves.filter { it.parameter in parameterIds })
 		}
-		fun authored(group: String, file: String, clip: MotionClip) = config.rigEdits.motionSources[clip.id]
-            ?.let { AppliedMotionRecords.compile(clip, it).copy(group = group, file = file) }
-            ?: Clip(clip.id, clip.name, group, file, clip.duration, clip.fps, clip.loop,
-			clip.fadeIn.takeUnless { clip.runtimeDefaultFades }, clip.fadeOut.takeUnless { clip.runtimeDefaultFades },
-			clip.curves.map(MotionGenerator::curve), clip.events.map { ClipEvent(it.time, it.value) })
+		fun authored(group: String, file: String, clip: MotionClip) = authoredClip(config, group, file, clip)
 		fun builtin(name: String, exclude: Set<String> = emptySet()) {
 			val settings = MotionPresetSettings.of(config, name)
 			if (settings.deleted) return

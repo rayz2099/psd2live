@@ -265,10 +265,14 @@ internal object WorkspaceModifierEdits {
         val removedPhysics = inputPhysics.keys - applied.authored.physics.groups.mapTo(HashSet()) { it.id }
         val physics = (existingPhysics.filterNot { it.id in removedPhysics }.map { changedPhysics[it.id] ?: it } + addedPhysics)
             .associateBy { it.id }.plus(dormantPhysics).values.toList()
+        val inputClips = input.clips.associateBy { it.id }
         val previousClips = document.rigEdits.motionClips.associateBy { it.id }
         val records = materializedNodes.flatMap { it.authoredMotions.orEmpty().map(MotionClips::fromJson) }.associateBy { it.id }
         val clips = applied.authored.clips.map { generated ->
             val owner = consumed.singleOrNull { it.type == "motion" && it.outputId("motion") == generated.id }
+            if (owner == null && generated.id !in records && inputClips[generated.id] == generated && generated.id in previousClips) {
+                return@map previousClips.getValue(generated.id)
+            }
             val source = records[generated.id] ?: owner?.let { MotionClips.fromJson(it.config) } ?: previousClips[generated.id]
             val record = source?.takeIf { it.curves.map(MotionGenerator::curve) == generated.curves &&
                 it.events.map { event -> io.github.psd2live.format.model.ClipEvent(event.time, event.value) } == generated.events }
@@ -280,9 +284,11 @@ internal object WorkspaceModifierEdits {
                 capturedRanges = applied.authored.parameters.filter { parameter -> record.curves.any { it.parameterId == parameter.id } }
                     .associate { it.id to MotionParameterRange(it.min, it.max, it.repeat) })
         }
+        val ownedOutputIds = consumed.mapNotNullTo(HashSet()) { if (it.type == "motion") it.outputId("motion") else null } + records.keys
+        val (modifierClips, ordinaryFromApplied) = clips.partition { it.id in ownedOutputIds }
         val consumedMotionIds = input.clips.mapTo(HashSet()) { it.id } + clips.map { it.id } + dormantMotions.map { it.id }
         val retainedDormant = document.rigEdits.motionClips.filter { it.id !in consumedMotionIds }
-        val nextClips = (clips + retainedDormant + dormantMotions).distinctBy { it.id }
+        val nextClips = (ordinaryFromApplied + retainedDormant + modifierClips + dormantMotions).distinctBy { it.id }
         val rawMotions = (materializedNodes.flatMap { it.materializedMotions() } + applied.authored.clips).associateBy { it.id }
         val motionSources = document.rigEdits.motionSources.filterKeys { id -> nextClips.any { it.id == id } }.toMutableMap()
         for (clip in nextClips) rawMotions[clip.id]?.let { motionSources[clip.id] = AppliedMotionRecords.source(clip, it) }

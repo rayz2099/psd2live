@@ -238,6 +238,7 @@ internal class WorkspaceRuntime<M>(
     suspend fun prepareDraft(
         projectId: String, expectedState: String, edits: List<WorkspaceDraftEdit<M>>,
         editFailure: (Int, Exception) -> Exception = { _, failure -> failure },
+        needsFreshModel: (Int) -> Boolean = { true },
     ): WorkspacePreparedDraft<M> {
         require(edits.size in 1..128) { "Use 1..128 edits" }
         val before = synchronized(lock) {
@@ -249,8 +250,27 @@ internal class WorkspaceRuntime<M>(
         var auxiliary = before.auxiliary
         var model = before.model
         var revision = WorkspaceRevisions.of(document)
+        var modelDirty = false
+        var lastDeferredIndex = -1
+        suspend fun syncDeferredModel() {
+            if (!modelDirty) return
+            currentCoroutineContext().ensureActive()
+            val previousModel = model
+            try {
+                model = if (observation == null) rebuildFrom?.invoke(document, model) ?: rebuild(document)
+                    else observation.build(revision, model) {
+                        rebuildFrom?.invoke(document, model) ?: rebuild(document)
+                    }
+                document = adopted(document, model)
+                revision = WorkspaceRevisions.of(document)
+                auxiliary = adoptedAuxiliary(previousModel, model, auxiliary)
+                modelDirty = false
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (failure: Exception) { throw editFailure(lastDeferredIndex.coerceAtLeast(0), failure) }
+        }
         for ((index, edit) in edits.withIndex()) {
             currentCoroutineContext().ensureActive()
+            if (modelDirty && needsFreshModel(index)) syncDeferredModel()
             try {
                 val candidate = edit.apply(WorkspaceDraft(document, auxiliary), model)
                 val nextRevision = WorkspaceRevisions.of(candidate.document)
@@ -258,18 +278,33 @@ internal class WorkspaceRuntime<M>(
                 if (nextRevision != revision) {
                     // Later commands must observe the rig produced by earlier commands in this draft. Reference images
                     // are view data no build reads: moving one keeps the model.
-                    model = if (onlyReferenceImagesChanged(document, candidate.document)) model
-                        else if (observation == null) rebuildFrom?.invoke(candidate.document, model) ?: rebuild(candidate.document)
-                        else observation.build(nextRevision, model) {
-                            rebuildFrom?.invoke(candidate.document, model) ?: rebuild(candidate.document)
-                        }
-                    document = adopted(candidate.document, model)
-                    revision = WorkspaceRevisions.of(document)
+                    if (onlyReferenceImagesChanged(document, candidate.document)) {
+                        document = adopted(candidate.document, model)
+                        revision = WorkspaceRevisions.of(document)
+                        auxiliary = adoptedAuxiliary(previousModel, model, candidate.auxiliary)
+                    } else if (index < edits.lastIndex && onlyMotionEditsChanged(document, candidate.document) && !needsFreshModel(index + 1)) {
+                        document = candidate.document
+                        revision = nextRevision
+                        auxiliary = candidate.auxiliary
+                        modelDirty = true
+                        lastDeferredIndex = index
+                    } else {
+                        model = if (observation == null) rebuildFrom?.invoke(candidate.document, model) ?: rebuild(candidate.document)
+                            else observation.build(nextRevision, model) {
+                                rebuildFrom?.invoke(candidate.document, model) ?: rebuild(candidate.document)
+                            }
+                        document = adopted(candidate.document, model)
+                        revision = WorkspaceRevisions.of(document)
+                        auxiliary = adoptedAuxiliary(previousModel, model, candidate.auxiliary)
+                        modelDirty = false
+                    }
+                } else {
+                    auxiliary = adoptedAuxiliary(previousModel, model, candidate.auxiliary)
                 }
-                auxiliary = adoptedAuxiliary(previousModel, model, candidate.auxiliary)
             } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (failure: Exception) { throw editFailure(index, failure) }
         }
+        syncDeferredModel()
         currentCoroutineContext().ensureActive()
         return WorkspacePreparedDraft(before, WorkspaceDraft(document, auxiliary), model, observation)
     }
@@ -441,3 +476,32 @@ internal class WorkspaceRuntime<M>(
 internal fun onlyReferenceImagesChanged(before: WorkspaceDocument, after: WorkspaceDocument): Boolean =
     before.layout.references != after.layout.references &&
         before.copy(layout = before.layout.copy(references = after.layout.references)) == after
+
+/**
+ * Whether [after] differs from [before] only in motion clip/preset state (or unapplied `motion` modifier configs).
+ * Such edits never change meshes, deformers, parameters, physics or atlas layout, so consecutive motion edits
+ * in one batch can share a single final rebuild.
+ */
+internal fun onlyMotionEditsChanged(before: WorkspaceDocument, after: WorkspaceDocument): Boolean {
+    if (before == after) return false
+    val beforeEdits = before.rigEdits
+    val afterEdits = after.rigEdits
+    if (after.copy(rigEdits = beforeEdits) != before) return false
+    val sameNonMotionOverlay = afterEdits.copy(
+        motionClips = beforeEdits.motionClips,
+        motionSources = beforeEdits.motionSources,
+        motionPresets = beforeEdits.motionPresets,
+        modifierStack = beforeEdits.modifierStack,
+    ) == beforeEdits
+    if (!sameNonMotionOverlay) return false
+    if (beforeEdits.modifierStack == afterEdits.modifierStack) return true
+    val oldRaw = beforeEdits.modifierStack ?: return false
+    val newRaw = afterEdits.modifierStack ?: return false
+    val oldStack = io.github.psd2live.core.modifier.RigModifierStack.fromJson(oldRaw)
+    val newStack = io.github.psd2live.core.modifier.RigModifierStack.fromJson(newRaw)
+    if (oldStack.copy(instances = newStack.instances) != newStack) return false
+    if (oldStack.instances.size != newStack.instances.size) return false
+    return oldStack.instances.zip(newStack.instances).all { (a, b) ->
+        a == b || (a.type == "motion" && a.id !in oldStack.appliedNodes && a.copy(config = b.config) == b)
+    }
+}

@@ -9,7 +9,12 @@ import java.util.concurrent.CancellationException
 import org.umamo.format.art.SourceArt
 import org.umamo.runtime.model.PuppetModel
 
-internal data class ModifierBaseSnapshot(val key: List<Any>, val model: RigPreviewModel, val input: RigIR)
+internal data class ModifierBaseSnapshot(
+    val modelKey: List<Any>,
+    val inputKey: List<Any>,
+    val model: RigPreviewModel,
+    val input: RigIR,
+)
 
 /** The single preview/export boundary for documents whose presets are explicit instances. */
 internal object RigModifierPipeline {
@@ -38,17 +43,28 @@ internal object RigModifierPipeline {
             "Legacy generators must be converted into explicit modifiers before enabling the stack"
         }
         val ordinary = ordinaryConfig(config)
-        // Mesh-only is a construction input here, not an export gate on the ordinary authored content.
-        val baseKey = listOf(artwork, ordinary, config.meshOnly && stack.instances.none { it.enabled } && stack.appliedCapabilities.isEmpty(), io.github.psd2live.i18n.I18n.currentLanguage)
-        val retained = pipeline.modifierBase?.takeIf { it.key == baseKey }
-        val base = retained?.model ?: RigBuildProfile.stage("modifier author input") {
+        val ordinaryWithoutMotions = ordinary.copy(
+            exportMotions = false,
+            rigEdits = ordinary.rigEdits.copy(
+                motionClips = emptyList(),
+                motionPresets = emptyMap(),
+                motionSources = emptyMap(),
+            ),
+        )
+        val meshOnlyGate = config.meshOnly && stack.instances.none { it.enabled } && stack.appliedCapabilities.isEmpty()
+        // Mesh-only base build never reads motion clips/presets/sources; split keys so motion edits reuse base.
+        val modelKey = listOf(artwork, ordinaryWithoutMotions, meshOnlyGate, io.github.psd2live.i18n.I18n.currentLanguage)
+        val inputKey = listOf(artwork, ordinary, meshOnlyGate, io.github.psd2live.i18n.I18n.currentLanguage)
+        val retainedModel = pipeline.modifierBase?.takeIf { it.modelKey == modelKey }
+        val base = retainedModel?.model ?: RigBuildProfile.stage("modifier author input") {
             pipeline.buildOrdinaryPreview(artwork, ordinary.copy(meshOnly = true),
                 ProgressListener { message, fraction -> progress.update(message, fraction * .8) }, previousAtlas)
         }
-        if (retained != null) RigBuildProfile.count("modifier author input cache hits")
-        val input = retained?.input ?: RigIrCompiler.compileAuthored(base.analysis, base.atlas, base.rig, config)
+        if (retainedModel != null) RigBuildProfile.count("modifier author input cache hits")
+        val input = retainedModel?.takeIf { it.inputKey == inputKey }?.input
+            ?: RigIrCompiler.compileAuthored(base.analysis, base.atlas, base.rig, config)
         // A failed binding does not invalidate its immutable ordinary artwork input.
-        pipeline.modifierBase = ModifierBaseSnapshot(baseKey, base, input)
+        pipeline.modifierBase = ModifierBaseSnapshot(modelKey, inputKey, base, input)
         val source = RigModifierSource(base.analysis, base.atlas, config, base.rig.layerIdByDrawableId, base.rig.copiedDrawableIds, base.rig.puppet, pipeline.meshCache)
         // Saving the initial automatic layout as an explicit arrangement is presentation bookkeeping.
         // Compare the resolved layout and let the evaluator compare the complete authored IR, including
@@ -64,8 +80,12 @@ internal object RigModifierPipeline {
                 progress.update("Evaluating modifier stack", .85)
             }
         }
-        val evaluated = base.rig.withModifierMeshes(PuppetIr.toPuppet(result.rig), result.rig.textures.tileArt)
-            .copy(modifierOutput = result.rig, modifierReport = result.report())
+        val rawEvaluated = base.rig.withModifierMeshes(PuppetIr.toPuppet(result.rig), result.rig.textures.tileArt)
+        val finalOutput = RigIrCompiler.withPostModifierAuthoredClips(rawEvaluated, config, input.clips, result.rig)
+        val evaluated = rawEvaluated.copy(
+            modifierOutput = finalOutput,
+            modifierReport = result.copy(rig = finalOutput).report(),
+        )
         val extra = RigModifierRasterAssets.layers(evaluated, config).filterNot { it.source.id.raw in base.atlas.placementByLayerId }
         val appended = RigModifierRasterAssets.append(base.atlas, extra, config)
         val arranged = RigModifierRasterAssets.arranged(extra, config)
@@ -84,7 +104,7 @@ internal object RigModifierPipeline {
         return base.copy(analysis = composed, atlas = atlas, rig = rig, config = config, runtimeBundle = bundle,
             modifierAuthorAtlas = base.atlas, modifierAuthorAnalysis = base.analysis).also {
                 it.modifierEvaluation = pipeline.modifierCache.snapshot
-                pipeline.modifierBase = ModifierBaseSnapshot(baseKey, base, input)
+                pipeline.modifierBase = ModifierBaseSnapshot(modelKey, inputKey, base, input)
                 it.modifierBaseSnapshot = pipeline.modifierBase
                 it.modifierBuildOwner = pipeline.modifierBuildOwner
             }

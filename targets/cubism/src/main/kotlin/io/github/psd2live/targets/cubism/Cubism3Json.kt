@@ -185,17 +185,19 @@ public object Cubism3Json {
 
 	private val prettyWriter = kotlinx.serialization.json.Json { prettyPrint = true }
 
-	/** A JSON number in scientific notation, not a digit run inside an identifier. */
-	private val exponent = Regex("""(?<![A-Za-z0-9_])-?(?:\d+\.\d*|\d*\.\d+|\d+)[eE][+-]?\d+""")
+	/** A JSON string literal or an unquoted JSON number in scientific notation. */
+	private val jsonStringOrExponent = Regex("""["](?:[^"\\]|\\.)*["]|((?<![A-Za-z0-9_])-?(?:\d+\.\d*|\d*\.\d+|\d+)[eE][+-]?\d+)""")
 
 	/**
 	 * Cubism Framework's JSON reader accepts a number only when a comma or a line break ends it, and only in
 	 * plain decimal: an exponent is a syntax error. Pretty-printing supplies the break, and exponents are
-	 * written out in full, so generated sidecars stay inside that subset.
+	 * written out in full (never touching substrings inside JSON strings), so generated sidecars stay inside
+	 * that subset.
 	 */
-	public fun normalize(source: String): String = exponent.replace(prettyWriter.encodeToString(
+	public fun normalize(source: String): String = jsonStringOrExponent.replace(prettyWriter.encodeToString(
 		kotlinx.serialization.json.JsonElement.serializer(), kotlinx.serialization.json.Json.parseToJsonElement(source))) { match ->
-		java.math.BigDecimal(match.value).toPlainString()
+		val number = match.groups[1]?.value ?: return@replace match.value
+		java.math.BigDecimal(number).toPlainString()
 	}
 
 	/** A JSON string literal, escaped the way kotlinx.serialization's JsonPrimitive prints it. */
