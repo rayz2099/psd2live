@@ -28,8 +28,29 @@ internal object WorkspaceAuthoringResultSchemas {
     )
     private val normalizedOperations = setOf(
         "parameter_create", "parameter_update", "parameter_delete", "swing_put", "swing_delete", "interior_put", "interior_delete",
-        "physics_put", "physics_delete", "physics_fit", "physics_config",
+        "physics_delete", "physics_config",
         "history_checkpoint", "history_checkout", "layer_add_from_asset", "layer_set_placement", "layer_finalize_placement", "layer_delete", "layer_restore", "layer_import_images",
+    )
+    private val physicsResponseOutput = s.obj(mapOf(
+        "parameter" to s.handle(),
+        "vertex" to s.integer(1, RigPhysicsEdit.MAX_SEGMENTS),
+        "scale" to s.number(),
+        "peak_to_peak" to s.number(0),
+        "peak_reach" to s.number(0),
+    ))
+    private val physicsResponse = s.obj(
+        mapOf(
+            "outputs" to s.array(physicsResponseOutput),
+            "low_amplitude_outputs" to s.array(s.handle()),
+            "note" to s.string(),
+        ),
+        setOf("outputs"),
+    )
+    private val physicsMutation = s.obj(
+        normalizedFields +
+            listOf("affectedLayerIds", "affectedParameterIds", "affectedObjectIds").associateWith { changed } +
+            ("response" to physicsResponse),
+        normalizedFields.keys,
     )
 
     fun forOperation(id: String): JsonObject? = when (id) {
@@ -38,6 +59,7 @@ internal object WorkspaceAuthoringResultSchemas {
         "swing_preview_render" -> WorkspaceObservationResultSchemas.forOperation("view_render_model")
         in compactOperations -> compact
         in normalizedOperations -> normalized
+        "physics_put", "physics_fit" -> physicsMutation
         "physics_import" -> s.obj(normalizedFields + mapOf("imported" to s.array(s.handle()), "disabled" to s.array(s.handle()),
             "missing_parameters" to s.dictionary(s.array(s.handle())), "fps" to s.integer(0, 240)), normalizedFields.keys + "imported")
         "preview_set", "preview_reset" -> pose

@@ -59,6 +59,30 @@ internal object WorkspacePhysicsEdits {
         else -> error("Not a pure physics document operation: ${operation.operation}")
     }
 
+    fun execute(operation: WorkspaceDocumentOperation, document: WorkspaceDocument, model: RigPreviewModel,
+                work: WorkspacePhysicsWork = WorkspacePhysicsWork.Direct): WorkspacePhysicsCandidate {
+        val next = apply(operation, document, model, work)
+        val report = when (operation.operation) {
+            "physics_put", "physics_fit" -> {
+                val id = operation.request.text("id")
+                val enabledArg = operation.request["enabled"]?.jsonPrimitive?.booleanOrNull
+                val onlyDisabled = operation.operation == "physics_put" && enabledArg == false &&
+                    operation.request.keys.all { it in setOf("id", "enabled", "state", "task_id", "mode") }
+                if (onlyDisabled) JsonObject(emptyMap())
+                else {
+                    val setting = resolveSetting(next, model, id)
+                    val ranges = PhysicsEngine.ranges(model.rig.puppet.parameters)
+                    if (setting != null && setting.inputs.isNotEmpty() && setting.outputs.isNotEmpty() &&
+                        setting.parameters.all { it in ranges }) {
+                        responseReport(setting, ranges, next.rigEdits.physicsFps)
+                    } else JsonObject(emptyMap())
+                }
+            }
+            else -> JsonObject(emptyMap())
+        }
+        return WorkspacePhysicsCandidate(next, report)
+    }
+
     fun fit(document: WorkspaceDocument, model: RigPreviewModel, id: String, target: Float,
             work: WorkspacePhysicsWork = WorkspacePhysicsWork.Direct): WorkspaceDocument {
         require(target.isFinite() && target in 0.1f..3f) { "Target fraction must be in 0.1..3" }
@@ -70,9 +94,60 @@ internal object WorkspacePhysicsEdits {
             PhysicsResponse.trace(group.setting, ranges, document.rigEdits.physicsFps, progress = progress, cancelled = cancelled)
         }
         val fitted = PhysicsAuthoring.fitScales(group.setting, trace.reach, target)
-        require(trace.reach.values.any { it > 0.01f }) { "No output of $id swings under a head sway; check its inputs" }
+        require(trace.reach.values.any { it > PhysicsAuthoring.MIN_PEAK }) { "No output of $id swings under a head sway; check its inputs" }
         return document.copy(rigEdits = PhysicsAuthoring.put(document.rigEdits, fitted, group.generated))
     }
+
+    // 在新文档未重建模型前解析已写入的物理组配置，供响应诊断直接仿真实际落盘的参数。
+    private fun resolveSetting(document: WorkspaceDocument, model: RigPreviewModel, id: String): RigPhysicsEdit? {
+        document.rigEdits.physicsEdits.firstOrNull { it.id == id }?.let { return it }
+        val stackRaw = document.rigEdits.modifierStack
+        if (stackRaw != null) {
+            val stack = io.github.psd2live.core.modifier.RigModifierStack.fromJson(stackRaw)
+            for (inst in stack.instances) {
+                val authored = stack.appliedNodes[inst.id]?.authoredPhysics.orEmpty()
+                val found = authored.map(RigPhysicsEdit::fromJson).firstOrNull { it.id == id }
+                if (found != null) return found
+            }
+        }
+        return WorkspaceDocumentEdits.physicsCatalog(document, model).firstOrNull { it.id == id }?.setting
+    }
+
+    // 在 physics_put / physics_fit 返回中附带标准激励下的实测峰峰值与占比，避免低幅值死物理静默漏过。
+    internal fun responseReport(
+        setting: RigPhysicsEdit,
+        ranges: Map<String, PhysicsEngine.Range>,
+        fps: Int,
+    ): JsonObject {
+        val trace = PhysicsResponse.trace(setting, ranges, fps)
+        val lowAmp = mutableListOf<String>()
+        val outputsJson = buildJsonArray {
+            setting.outputs.forEachIndexed { idx, out ->
+                val reach = round3(trace.reach[idx] ?: 0f)
+                val p2p = round3(trace.peakToPeak[out.parameter] ?: 0f)
+                if (reach < LOW_AMPLITUDE_REACH) lowAmp += out.parameter
+                addJsonObject {
+                    put("parameter", out.parameter)
+                    put("vertex", out.vertex)
+                    put("scale", round3(out.scale))
+                    put("peak_to_peak", p2p)
+                    put("peak_reach", reach)
+                }
+            }
+        }
+        return buildJsonObject {
+            putJsonObject("response") {
+                put("outputs", outputsJson)
+                if (lowAmp.isNotEmpty()) {
+                    put("low_amplitude_outputs", JsonArray(lowAmp.map(::JsonPrimitive)))
+                    put("note", "Low simulated response (<5% range) on ${lowAmp.joinToString()}; run physics_fit or raise output scale/normalization.")
+                }
+            }
+        }
+    }
+
+    private const val LOW_AMPLITUDE_REACH = 0.05f
+    private fun round3(v: Float): Float = kotlin.math.round(v * 1000f) / 1000f
 
     fun import(document: WorkspaceDocument, model: RigPreviewModel, text: String): WorkspacePhysicsCandidate {
         val imported = PhysicsAuthoring.import(document.rigEdits, WorkspaceDocumentEdits.physicsCatalog(document, model), text,

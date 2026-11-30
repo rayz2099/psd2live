@@ -1617,9 +1617,9 @@ internal class WorkspaceHost<V>(
         result.mutation
     }
 
-    override suspend fun putPhysics(arguments: kotlinx.serialization.json.JsonObject, expectedState: String, taskId: String?): WorkspaceMutationResult {
+    override suspend fun putPhysics(arguments: kotlinx.serialization.json.JsonObject, expectedState: String, taskId: String?): Pair<WorkspaceMutationResult, kotlinx.serialization.json.JsonObject> {
         val id = arguments["id"]?.jsonPrimitive?.contentOrNull ?: throw IllegalArgumentException("id is required")
-        return physicsCommand(WorkspaceDocumentOperation("physics_put", arguments), expectedState, "Set physics $id", taskId).first
+        return physicsCommand(WorkspaceDocumentOperation("physics_put", arguments), expectedState, "Set physics $id", taskId)
     }
 
     override fun simulatePhysics(arguments: kotlinx.serialization.json.JsonObject, progress: (Float) -> Unit,
@@ -1640,13 +1640,13 @@ internal class WorkspaceHost<V>(
     }
 
     override suspend fun fitPhysics(id: String, target: Float, expectedState: String,
-                                    observedPeaks: Map<Int, Float>?): WorkspaceMutationResult =
+                                    observedPeaks: Map<Int, Float>?): Pair<WorkspaceMutationResult, kotlinx.serialization.json.JsonObject> =
         physicsCommand(WorkspaceDocumentOperation("physics_fit", kotlinx.serialization.json.buildJsonObject {
             put("id", id); put("target", target * 100f)
             observedPeaks?.let { peaks -> put("observed_peaks", kotlinx.serialization.json.buildJsonObject {
                 peaks.toSortedMap().forEach { (index, reach) -> put(index.toString(), reach) }
             }) }
-        }), expectedState, "Fitted physics scales $id").first
+        }), expectedState, "Fitted physics scales $id")
 
     private suspend fun physicsCommand(operation: WorkspaceDocumentOperation, expectedState: String, summary: String,
                                        taskId: String? = null): Pair<WorkspaceMutationResult, kotlinx.serialization.json.JsonObject> = editMutex.withLock {

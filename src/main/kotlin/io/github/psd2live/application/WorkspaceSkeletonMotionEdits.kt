@@ -5,6 +5,7 @@ import io.github.psd2live.core.BoneEnd
 import io.github.psd2live.core.MotionClip
 import io.github.psd2live.core.MotionClips
 import io.github.psd2live.core.MotionCurve
+import io.github.psd2live.core.MotionCurveMath
 import io.github.psd2live.core.MotionEvent
 import io.github.psd2live.core.MotionHandle
 import io.github.psd2live.core.MotionInterpolation
@@ -18,6 +19,7 @@ import io.github.psd2live.core.SkeletonDraftEdits
 import io.github.psd2live.core.SkeletonSpec
 import kotlinx.serialization.json.*
 import kotlin.math.abs
+import kotlin.math.round
 
 /** Pure candidate edits shared by application commands. The runtime command boundary owns persistence. */
 internal object WorkspaceSkeletonMotionEdits {
@@ -113,7 +115,8 @@ internal object WorkspaceSkeletonMotionEdits {
             "put" -> {
                 val fields = request.getValue("clip").jsonObject
                 val parsed = MotionClips.fromJson(fields)
-                val clip = if ("file" in fields) parsed else parsed.copy(fileStem = current.singleOrNull { it.id == parsed.id }?.fileStem)
+                val eased = easeClipPut(parsed, fields, parameters)
+                val clip = if ("file" in fields) eased else eased.copy(fileStem = current.singleOrNull { it.id == eased.id }?.fileStem)
                 current.filterNot { it.id == clip.id } + clip
             }
             "delete" -> {
@@ -142,9 +145,18 @@ internal object WorkspaceSkeletonMotionEdits {
             "set_key" -> {
                 val clip = requireClip(current, request.requiredText("id"))
                 val parameter = request.requiredText("parameter")
-                val key = parseKey(request.getValue("key").jsonObject)
+                val keyJson = request.getValue("key").jsonObject
+                val key = parseKey(keyJson)
                 val curve = clip.curve(parameter)
-                val replacement = MotionCurve(parameter, MotionClips.normalized(curve?.keys.orEmpty() + key))
+                val easedKeys = easeSetKey(
+                    existing = curve?.keys.orEmpty(),
+                    inserted = key,
+                    explicitIn = "in" in keyJson,
+                    explicitOut = "out" in keyJson,
+                    clip = clip,
+                    param = parameters.firstOrNull { it.id.raw == parameter },
+                )
+                val replacement = MotionCurve(parameter, easedKeys)
                 val updated = clip.copy(curves = if (curve == null) clip.curves + replacement
                     else clip.curves.map { if (it.parameterId == parameter) replacement else it })
                 current.map { if (it.id == clip.id) updated else it }
@@ -287,6 +299,111 @@ internal object WorkspaceSkeletonMotionEdits {
             ?: MotionInterpolation.BEZIER
         return MotionKey(value.getValue("time").jsonPrimitive.float, value.getValue("value").jsonPrimitive.float,
             interpolation, handle("out"), handle("in"))
+    }
+
+    private data class KeyWithFlags(val key: MotionKey, val hasIn: Boolean, val hasOut: Boolean)
+
+    /**
+     * 对 motion_put 中未显式提供 in/out 的 Bezier 关键帧自动推导平滑切线，
+     * 避免默认零斜率在单调中间帧形成机械停顿；已捕获曲线及显式控制柄原样保留。
+     */
+    private fun easeClipPut(
+        clip: MotionClip,
+        fields: JsonObject,
+        parameters: List<org.umamo.runtime.model.Parameter>,
+    ): MotionClip {
+        val rawCurves = fields["curves"]?.jsonArray.orEmpty().map { it.jsonObject }
+        if (rawCurves.isEmpty() || clip.curves.isEmpty()) return clip
+        val byParam = parameters.associateBy { it.id.raw }
+        val rawByParam = rawCurves.associateBy { it.requiredText("parameter") }
+        val easedCurves = clip.curves.map { curve ->
+            if (curve.parameterId in clip.capturedRanges || curve.keys.size < 2) return@map curve
+            val rawKeys = rawByParam[curve.parameterId]?.get("keys")?.jsonArray ?: return@map curve
+            val flagged = normalizedWithFlags(rawKeys)
+            if (flagged.size != curve.keys.size) return@map curve
+            val closedSeam = isClosedLoopSeam(curve.keys, clip, byParam[curve.parameterId])
+            val explicitIn = flagged.map { it.hasIn }
+            val explicitOut = flagged.map { it.hasOut }
+            val eased = MotionCurveMath.easeOmittedHandles(curve.keys, explicitIn, explicitOut, closedSeam)
+            curve.copy(keys = eased)
+        }
+        return clip.copy(curves = easedCurves)
+    }
+
+    /**
+     * 对 motion_set_key 新增/修改的关键帧及其相邻默认平切关键帧自动补全平滑切线，
+     * 使逐帧构建动画也能获得连贯过渡，同时不覆盖已有显式非默认控制柄及非相邻关键帧。
+     */
+    private fun easeSetKey(
+        existing: List<MotionKey>,
+        inserted: MotionKey,
+        explicitIn: Boolean,
+        explicitOut: Boolean,
+        clip: MotionClip,
+        param: org.umamo.runtime.model.Parameter?,
+    ): List<MotionKey> {
+        val keys = MotionClips.normalized(existing + inserted)
+        if (keys.size < 2) return keys
+        val editedIdx = keys.indexOfLast { abs(it.time - inserted.time) < MotionClips.TIME_EPSILON }
+        if (editedIdx < 0) return keys
+        val closedSeam = isClosedLoopSeam(keys, clip, param)
+        val defaultHandle = MotionHandle()
+        val neighbors = buildSet {
+            if (editedIdx > 0) add(editedIdx - 1)
+            if (editedIdx < keys.lastIndex) add(editedIdx + 1)
+            if (closedSeam && editedIdx == 0) add(keys.lastIndex)
+            if (closedSeam && editedIdx == keys.lastIndex) add(0)
+        }
+        val explicitInFlags = keys.indices.map { idx ->
+            when {
+                idx == editedIdx -> explicitIn
+                idx in neighbors -> keys[idx].inHandle != defaultHandle
+                else -> true
+            }
+        }
+        val explicitOutFlags = keys.indices.map { idx ->
+            when {
+                idx == editedIdx -> explicitOut
+                idx in neighbors -> keys[idx].outHandle != defaultHandle
+                else -> true
+            }
+        }
+        return MotionCurveMath.easeOmittedHandles(keys, explicitInFlags, explicitOutFlags, closedSeam)
+    }
+
+    // 与 MotionData.normalized 保持完全一致的时间排序与同时间戳覆盖规则，确保显式控制柄标记逐一对齐。
+    private fun normalizedWithFlags(rawKeys: JsonArray): List<KeyWithFlags> {
+        val items = rawKeys.map { elem ->
+            val obj = elem.jsonObject
+            KeyWithFlags(parseKey(obj), "in" in obj, "out" in obj)
+        }
+        val sorted = items.withIndex().sortedWith(compareBy({ it.value.key.time }, { it.index })).map { it.value }
+        val result = ArrayList<KeyWithFlags>(sorted.size)
+        for (item in sorted) {
+            if (result.isNotEmpty() && abs(result.last().key.time - item.key.time) < MotionClips.TIME_EPSILON) {
+                result[result.lastIndex] = item
+            } else {
+                result += item
+            }
+        }
+        return result
+    }
+
+    // 仅在 loop=true 且首尾真正覆盖 0..duration 并首尾闭合时才跨接缝延续斜率，避免未闭合曲线扭曲端点控制柄。
+    private fun isClosedLoopSeam(
+        keys: List<MotionKey>,
+        clip: MotionClip,
+        param: org.umamo.runtime.model.Parameter?,
+    ): Boolean {
+        if (!clip.loop || keys.size < 3) return false
+        val first = keys.first()
+        val last = keys.last()
+        if (first.time > MotionClips.TIME_EPSILON || abs(last.time - clip.duration) > MotionClips.TIME_EPSILON) return false
+        val span = param?.let { it.max - it.min } ?: 0f
+        val diff = last.value - first.value
+        val gap = if (param?.repeat == true && span > 0f) diff - round(diff / span) * span else diff
+        val tol = 1e-3f * (if (span > 0f) span else 1f)
+        return abs(gap) <= tol
     }
 
     private fun JsonObject.requiredText(key: String): String = getValue(key).jsonPrimitive.content

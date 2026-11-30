@@ -496,6 +496,7 @@ internal fun registerAuthoringOperations(registry: WorkspaceOperationRegistry, w
                     if (id == "physics_import") listOf("imported", "disabled", "missing_parameters", "fps").forEach { field ->
                         value[field]?.let { put(field, it) }
                     }
+                    if (id == "physics_put" || id == "physics_fit") value["response"]?.let { put("response", it) }
                 })
             }
         }

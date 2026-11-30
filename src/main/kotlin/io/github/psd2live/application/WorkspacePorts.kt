@@ -285,16 +285,16 @@ interface WorkspaceCanvasVisibilityPort {
 interface WorkspacePhysicsPort {
     /** Panel intents resolve IDs, presets and observed response against the same isolated candidate. */
     suspend fun editPhysics(intent: WorkspacePhysicsIntent, expectedState: String): Pair<WorkspaceMutationResult, JsonObject>
-    /** [arguments] are a `physics_put` request, laid over the group with that ID. */
-    suspend fun putPhysics(arguments: JsonObject, expectedState: String, taskId: String?): WorkspaceMutationResult
+    /** [arguments] are a `physics_put` request, laid over the group with that ID; the second value carries simulated response diagnostics. */
+    suspend fun putPhysics(arguments: JsonObject, expectedState: String, taskId: String?): Pair<WorkspaceMutationResult, JsonObject>
     suspend fun deletePhysics(id: String, expectedState: String): WorkspaceMutationResult
     /** Sets the evaluation [order] (group IDs first, the rest after) and/or the physics [fps]. */
     suspend fun configurePhysics(order: List<String>?, fps: Int?, expectedState: String): WorkspaceMutationResult
     /** Imports a physics3.json at [path] as user groups; the result lists what it did. */
     suspend fun importPhysics(path: String, expectedState: String): Pair<WorkspaceMutationResult, JsonObject>
-    /** Scales group [id]'s outputs so a standard head sway swings each to [target] of its parameter's end. */
+    /** Scales group [id]'s outputs so a standard head sway swings each to [target] of its parameter's end; the second value reports post-fit response. */
     /** With [observedPeaks] (output index to reach, as an audition measured it) the standard sway is not traced. */
-    suspend fun fitPhysics(id: String, target: Float, expectedState: String, observedPeaks: Map<Int, Float>? = null): WorkspaceMutationResult
+    suspend fun fitPhysics(id: String, target: Float, expectedState: String, observedPeaks: Map<Int, Float>? = null): Pair<WorkspaceMutationResult, JsonObject>
 }
 
 interface WorkspaceSimulationPort {

@@ -94,6 +94,8 @@ object PhysicsResponse {
         val hold: Float,
         /** Per output index, how far its unclamped swing reached toward the parameter's end (1 = exactly). */
         val reach: Map<Int, Float> = emptyMap(),
+        /** 每个输出参数在标准激励下的实测峰峰值（参数原生单位），供 physics_put / physics_fit 返回幅值诊断。 */
+        val peakToPeak: Map<String, Float> = emptyMap(),
     ) {
         /** When [parameter] last left 5% of its half range around its final value, in seconds. */
         fun settleTime(parameter: String): Float {
@@ -105,6 +107,30 @@ object PhysicsResponse {
         fun peak(parameter: String): Float = outputs[parameter]?.maxOfOrNull { abs(it) } ?: 0f
     }
 
+    /**
+     * 为每个输入参数推导与默认静止位相反/满幅的激励增量：
+     * 避免原 PhysicsDrag 水平拖拽导致 ParamAngleY/ParamAngleZ/ParamEyeBallY 以及 default==max 参数（如睁眼）零激励。
+     */
+    private fun stimulusDeltas(
+        inputs: List<PhysicsInput>,
+        ranges: Map<String, PhysicsEngine.Range>,
+    ): Map<String, Float> = buildMap {
+        for (input in inputs) {
+            val range = ranges[input.parameter] ?: continue
+            val up = (range.max - range.default).coerceAtLeast(0f)
+            val down = (range.default - range.min).coerceAtLeast(0f)
+            // X 正移与 Angle 负移在 Cubism 物理中驱动同一摆向，保持同向叠加以免多输入组正负互抵。
+            val preferNeg = (input.type == PhysicsSourceType.ANGLE) xor input.reflect
+            val delta = when {
+                preferNeg && down > 0f -> -down
+                !preferNeg && up > 0f -> up
+                up >= down -> up
+                else -> -down
+            }
+            if (delta != 0f) put(input.parameter, delta)
+        }
+    }
+
     fun trace(setting: RigPhysicsEdit, ranges: Map<String, PhysicsEngine.Range>, physicsFps: Int = RigEditOverlay.DEFAULT_PHYSICS_FPS,
         hold: Float = 1f, duration: Float = 3.5f, progress: (Float) -> Unit = {}, cancelled: () -> Boolean = { false }): Trace {
         fun check() { if (cancelled()) throw java.util.concurrent.CancellationException("Physics fitting cancelled") }
@@ -113,24 +139,38 @@ object PhysicsResponse {
         val frames = (duration * fps).toInt()
         val engine = PhysicsEngine(listOf(setting), ranges, physicsFps.toFloat())
         val drag = PhysicsDrag()
-        val inputs = setting.inputs.map { it.parameter }
-        val outputs = setting.outputs.map { it.parameter }.filter { it in ranges }.associateWith { FloatArray(frames) }
+        val deltas = stimulusDeltas(setting.inputs, ranges)
+        val outputParams = setting.outputs.map { it.parameter }.filter { it in ranges }.distinct()
+        val outputs = outputParams.associateWith { FloatArray(frames) }
+        val minSeen = outputParams.associateWith { Float.POSITIVE_INFINITY }.toMutableMap()
+        val maxSeen = outputParams.associateWith { Float.NEGATIVE_INFINITY }.toMutableMap()
         val times = FloatArray(frames)
         val dragTrace = FloatArray(frames)
         engine.settle(emptyMap(), progress = { progress(0.1f * it) }, cancelled = cancelled)
         engine.strands.forEach { it.resetPeaks() }
+        val frameInputs = HashMap<String, Float>(deltas.size)
         for (f in 0 until frames) {
             check()
             val t = f.toFloat() / fps
             if (t < hold) drag.target(1f, 0f) else drag.release()
             drag.update(1f / fps)
-            val out = engine.step(drag.apply(emptyMap(), inputs, ranges), 1f / fps)
+            frameInputs.clear()
+            for ((param, delta) in deltas) {
+                val range = ranges.getValue(param)
+                val lo = minOf(range.min, range.max)
+                val hi = maxOf(range.min, range.max)
+                frameInputs[param] = (range.default + delta * drag.x).coerceIn(lo, hi)
+            }
+            val out = engine.step(frameInputs, 1f / fps)
             times[f] = t
             dragTrace[f] = drag.x
             for ((p, trace) in outputs) {
                 val r = ranges.getValue(p)
+                val value = out[p] ?: r.default
+                if (value < minSeen.getValue(p)) minSeen[p] = value
+                if (value > maxSeen.getValue(p)) maxSeen[p] = value
                 val half = maxOf(abs(r.max - r.default), abs(r.min - r.default)).coerceAtLeast(1e-6f)
-                trace[f] = ((out[p] ?: r.default) - r.default) / half
+                trace[f] = (value - r.default) / half
             }
             progress(0.1f + 0.9f * (f + 1) / frames)
         }
@@ -138,6 +178,11 @@ object PhysicsResponse {
         val strand = engine.strands.single()
         val reach = setting.outputs.indices.filter { setting.outputs[it].parameter in ranges }
             .associateWith { strand.peakFraction(it, ranges.getValue(setting.outputs[it].parameter)) }
-        return Trace(times, dragTrace, outputs, hold, reach)
+        val peakToPeak = outputParams.associateWith { p ->
+            val lo = minSeen.getValue(p)
+            val hi = maxSeen.getValue(p)
+            if (lo.isFinite() && hi.isFinite()) (hi - lo).coerceAtLeast(0f) else 0f
+        }
+        return Trace(times, dragTrace, outputs, hold, reach, peakToPeak)
     }
 }

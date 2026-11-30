@@ -76,7 +76,8 @@ object PhysicsAuthoring {
             o.copy(scale = kotlin.math.round(o.scale * target / peak * 1000f) / 1000f)
         })
 
-    private const val MIN_PEAK = 0.01f
+    // 低阈值确保初始 scale 偏小（如 0.001..0.009 占比）的真实摆动也能被 physics_fit 标定，仅跳过零响应输出。
+    internal const val MIN_PEAK = 1e-4f
 
     /** What a physics3.json import did. */
     data class Imported(
@@ -140,10 +141,13 @@ object PhysicsAuthoring {
         return generateSequence(1) { it + 1 }.map { "PhysicsCustom$it" }.first { it !in used }
     }
 
-    /** A new hanging pendulum: head and body sway in, one hair-like segment, no output yet. */
+    /**
+     * 新建悬挂摆锤模板：默认角度归一化采用 ±30°（与 swing_put / backHair / 骨骼物理一致），
+     * 避免默认 ±10° 叠加默认 scale=1 造成手动 physics_put 摆幅过小几近静止。
+     */
     fun template(id: String, name: String, available: Set<String>, segments: Int = 1) = RigPhysicsEdit(
         id, name, PhysicsGenerator.headAndBodyInputs(available), emptyList(),
-        List(segments) { PhysicsSegment(10f / segments, 0.9f, 0.9f, 1.2f) }, PhysicsNormalization(angleMin = -10f, angleMax = 10f),
+        List(segments) { PhysicsSegment(10f / segments, 0.9f, 0.9f, 1.2f) }, PhysicsNormalization(angleMin = -30f, angleMax = 30f),
     )
 
     /** Parameters that already have a writer other than [except]; a group may not take them as outputs. */

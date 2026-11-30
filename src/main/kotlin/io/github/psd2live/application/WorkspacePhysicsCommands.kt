@@ -73,7 +73,7 @@ internal class WorkspacePhysicsCommands(private val runtime: WorkspaceRuntime<Ri
         var report = JsonObject(emptyMap())
         val commit = commands.executeCandidate(projectId, state, summary, author, taskId, mutation = { document, model ->
             val candidate = if (text != null) WorkspacePhysicsEdits.import(document, model, text)
-                else WorkspacePhysicsCandidate(WorkspacePhysicsEdits.apply(operation, document, model, work))
+                else WorkspacePhysicsEdits.execute(operation, document, model, work)
             report = candidate.report
             context.ensureActive()
             context[WorkspaceJobContext]?.progress(0.8f, "Rebuilding physics candidate")

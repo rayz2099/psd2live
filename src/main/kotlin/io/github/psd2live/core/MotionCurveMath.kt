@@ -65,6 +65,49 @@ internal object MotionCurveMath {
 		}
 	}
 
+	/**
+	 * 为省略控制柄的 Bezier 关键帧自动推导 Fritsch-Carlson 单调平滑斜率，
+	 * 消除单调过渡中间帧的零斜率卡顿，同时严格保留调用方显式提供的控制柄与极值/保持段平切。
+	 */
+	fun easeOmittedHandles(
+		keys: List<MotionKey>,
+		explicitIn: List<Boolean>,
+		explicitOut: List<Boolean>,
+		loop: Boolean = false,
+	): List<MotionKey> {
+		require(keys.size == explicitIn.size && keys.size == explicitOut.size)
+		if (keys.size < 2) return keys
+		val points = keys.map { it.time to it.value }
+		val knots = easedKnots(points, loop)
+		return keys.indices.map { i ->
+			val key = keys[i]
+			val before = if (i > 0) key.time - keys[i - 1].time else 0f
+			val after = if (i < keys.lastIndex) keys[i + 1].time - key.time else 0f
+			val prevInterp = if (i > 0) keys[i - 1].interpolation else null
+			val prevStepped = prevInterp == MotionInterpolation.STEPPED || prevInterp == MotionInterpolation.INVERSE_STEPPED
+			val currStepped = key.interpolation == MotionInterpolation.STEPPED || key.interpolation == MotionInterpolation.INVERSE_STEPPED
+			val outHandle = when {
+				explicitOut[i] -> key.outHandle
+				key.interpolation != MotionInterpolation.BEZIER || i == keys.lastIndex -> key.outHandle
+				prevStepped -> MotionHandle()
+				else -> {
+					val outY = knots[i].outSlope * after * THIRD + 0f
+					MotionHandle(THIRD, outY)
+				}
+			}
+			val inHandle = when {
+				explicitIn[i] -> key.inHandle
+				i == 0 || prevInterp != MotionInterpolation.BEZIER -> key.inHandle
+				currStepped -> MotionHandle()
+				else -> {
+					val inY = -knots[i].inSlope * before * THIRD + 0f
+					MotionHandle(THIRD, inY)
+				}
+			}
+			key.copy(outHandle = outHandle, inHandle = inHandle)
+		}
+	}
+
 	/** The value of [curve] at [time], held before its first key and after its last. */
 	fun value(curve: MotionCurve, time: Float): Float = MotionClips.sample(curve, time)
 

@@ -52,7 +52,7 @@ internal object WorkspacePhysicsIntents {
                 require(intent.peaks.all { (index, peak) -> index in setting.outputs.indices && peak.isFinite() && peak >= 0f }) {
                     "Observed physics peaks must be finite, nonnegative and identify an output"
                 }
-                require(intent.peaks.values.any { it > 0.01f }) { "No physics output has a measured response" }
+                require(intent.peaks.values.any { it > PhysicsAuthoring.MIN_PEAK }) { "No physics output has a measured response" }
                 require(intent.target.isFinite() && intent.target in 0.1f..3f) { "Target fraction must be in 0.1..3" }
                 put(PhysicsAuthoring.fitScales(setting, intent.peaks, intent.target))
             }

@@ -371,7 +371,8 @@ private fun registerCatalogPhysicsCommands(catalog: WorkspaceCommands, physics: 
         inputSchema = physicsPutSchema(), hints = MUTATING,
     ) { request -> mutationResult {
         val arguments = request.arguments
-        physics.putPhysics(arguments, request.requiredString("state"), request.optionalString("task_id")).toJson()
+        val (result, report) = physics.putPhysics(arguments, request.requiredString("state"), request.optionalString("task_id"))
+        kotlinx.serialization.json.JsonObject(result.toJson() + report)
     } }
 
     catalog.register(
@@ -427,7 +428,8 @@ private fun registerCatalogPhysicsCommands(catalog: WorkspaceCommands, physics: 
     ) { request -> mutationResult {
         val target = (request.arguments.get("target")?.jsonPrimitive?.floatOrNull ?: 100f) / 100f
         val observed = request.arguments["observed_peaks"]?.let(WorkspacePhysicsEdits::observedPeaks)
-        physics.fitPhysics(request.requiredString("id"), target, request.requiredString("state"), observed).toJson()
+        val (result, report) = physics.fitPhysics(request.requiredString("id"), target, request.requiredString("state"), observed)
+        kotlinx.serialization.json.JsonObject(result.toJson() + report)
     } }
 }
 

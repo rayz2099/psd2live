@@ -177,7 +177,7 @@ internal fun PhysicsGroupEditor(
 				onFit = {
 					// The swing seen on the pendulum so far, as Cubism Editor fits to the playback's maximum;
 					// before anything has moved, a standard head sway.
-					val seen = runtime.peaks.filterValues { it > 0.01f }
+					val seen = runtime.peaks.filterValues { it > io.github.psd2live.core.PhysicsAuthoring.MIN_PEAK }
 					viewModel.fitPhysicsScales(group.id, seen.ifEmpty { PhysicsResponse.trace(setting, ranges, state.rigEdits.physicsFps).reach })
 				},
 				onReset = runtime::resetPeaks,
